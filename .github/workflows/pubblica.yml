@@ -1,0 +1,66 @@
+# SuperProf – pubblicazione automatica di una versione (repository diebar78/SuperProf-releases)
+#
+# Claude invia sul ramo "upload": VERSION, NOTE.md, latest.yml, il .blockmap e l'installer diviso in parti
+# (SuperProf-Setup-X.exe.part-aa, -ab, ...). latest.yml arriva per ultimo e fa partire questo flusso, che:
+#   1. ricompone l'installer e ne controlla l'impronta SHA-512 con quella scritta in latest.yml;
+#   2. crea (o aggiorna) la release vX con le note e carica exe, blockmap e latest.yml;
+#   3. cancella il ramo "upload" (i file restano solo nella release).
+# SuperProf installato legge latest.yml dall'ultima release per sapere se c'è una versione nuova.
+name: Pubblica versione
+
+on:
+  push:
+    branches: [upload]
+    paths: [latest.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pubblica
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: upload
+
+      - name: Ricomponi e verifica l'installer
+        run: |
+          set -euo pipefail
+          V="$(tr -d ' \r\n' < VERSION)"
+          EXE="SuperProf-Setup-$V.exe"
+          ls -la
+          cat "$EXE".part-* > "$EXE"
+          rm -f "$EXE".part-*
+          EXPECTED="$(grep -m1 '^sha512:' latest.yml | awk '{print $2}')"
+          ACTUAL="$(openssl dgst -sha512 -binary "$EXE" | base64 -w0)"
+          if [ "$EXPECTED" != "$ACTUAL" ]; then echo "::error::Impronta SHA-512 diversa da latest.yml: installer danneggiato"; exit 1; fi
+          grep -q "^version: $V\$" latest.yml || { echo "::error::latest.yml non corrisponde a $V"; exit 1; }
+          echo "V=$V" >> "$GITHUB_ENV"
+          echo "EXE=$EXE" >> "$GITHUB_ENV"
+          echo "Installer $EXE verificato ($(stat -c %s "$EXE") byte)"
+
+      - name: Crea o aggiorna la release
+        run: |
+          set -euo pipefail
+          TITLE="$(head -n1 NOTE.md | sed 's/^# *//')"
+          tail -n +2 NOTE.md > body.md
+          if gh release view "v$V" > /dev/null 2>&1; then
+            gh release edit "v$V" --title "$TITLE" --notes-file body.md --draft=false --latest
+            gh release upload "v$V" "$EXE" "$EXE.blockmap" latest.yml --clobber
+          else
+            gh release create "v$V" "$EXE" "$EXE.blockmap" latest.yml --title "$TITLE" --notes-file body.md --target main --latest
+          fi
+          echo "Pubblicata: https://github.com/$GH_REPO/releases/tag/v$V"
+
+      - name: Cancella il ramo di caricamento
+        if: success()
+        run: git push origin --delete upload || true
